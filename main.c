@@ -1,17 +1,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
 
 #include "config.h"
 #include "capture.h"
 #include "playback.h"
 #include "ipc.h"
+#include "network.h"
 
 #define TEST_SECONDS 10
+
+// Print receiver statistics every ~5 seconds
+#define STATS_INTERVAL_FRAMES (SAMPLE_RATE * 5 / FRAME_SIZE)
+
+// Cleared by SIGINT/SIGTERM to end a network call
+static volatile sig_atomic_t running = 1;
+
+
+// Signal handler: request a clean shutdown
+static void handle_stop(int sig)
+{
+    (void)sig;
+    running = 0;
+}
+
+
+// Install the shutdown handler (inherited by forked children)
+static void install_stop_handler(void)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_stop;
+    sigemptyset(&sa.sa_mask);
+
+    // No SA_RESTART: blocking calls return EINTR so loops can exit
+    sa.sa_flags = 0;
+
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
 
 
 // Capture child process
@@ -106,23 +141,265 @@ int run_playback(int fd)
 }
 
 
-// Main process
-int main(void)
+// Sender child process: microphone -> UDP
+int run_sender(const char *peer_ip, int peer_port)
+{
+    int16_t buffer[FRAME_SIZE];
+    net_sender_t sender;
+    int overflow = 0;
+    int result;
+    int status = 0;
+
+    printf("[SENDER] PID: %d, Sending to %s:%d\n",
+           (int)getpid(), peer_ip, peer_port);
+
+    if (net_sender_open(&sender, peer_ip, peer_port) == -1)
+        return 1;
+
+    if (capture_init() == -1)
+    {
+        net_sender_close(&sender);
+        return 1;
+    }
+
+    // Send audio frames until the call ends
+    while (running)
+    {
+        result = capture_read(buffer);
+
+        if (result == -1)
+        {
+            status = 1;
+            break;
+        }
+
+        if (result == 1)
+            overflow++;
+
+        if (net_send_frame(&sender, buffer) == -1)
+        {
+            status = 1;
+            break;
+        }
+    }
+
+    capture_close();
+    net_sender_close(&sender);
+
+    printf("[SENDER] Sent: %u, Send errors: %u, Overflow: %d\n",
+           sender.sent, sender.send_errors, overflow);
+
+    return status;
+}
+
+
+// Receiver child process: UDP -> speaker
+int run_receiver(int local_port)
+{
+    int16_t buffer[FRAME_SIZE];
+    net_receiver_t receiver;
+    int underflow = 0;
+    int result;
+    int status = 0;
+
+    printf("[RECEIVER] PID: %d, Listening on UDP port %d\n",
+           (int)getpid(), local_port);
+
+    if (net_receiver_open(&receiver, local_port) == -1)
+        return 1;
+
+    if (playback_init() == -1)
+    {
+        net_receiver_close(&receiver);
+        return 1;
+    }
+
+    // Receive and play audio frames until the call ends
+    while (running)
+    {
+        result = net_recv_frame(&receiver, buffer);
+
+        if (result == NET_ERROR)
+        {
+            status = 1;
+            break;
+        }
+
+        // Timeout or late/invalid packet
+        if (result != NET_OK)
+            continue;
+
+        result = playback_write(buffer);
+
+        if (result == -1)
+        {
+            status = 1;
+            break;
+        }
+
+        if (result == 1)
+            underflow++;
+
+        if (receiver.received % STATS_INTERVAL_FRAMES == 0)
+            net_receiver_print_stats(&receiver);
+    }
+
+    playback_close();
+    net_receiver_close(&receiver);
+
+    net_receiver_print_stats(&receiver);
+    printf("[RECEIVER] Underflow: %d\n", underflow);
+
+    return status;
+}
+
+
+// Wait for both children; when one ends, stop the other
+// Returns 0 if both exited successfully
+static int wait_call_children(pid_t a, pid_t b)
+{
+    int remaining = 2;
+    int forwarded = 0;
+    int failed = 0;
+    int status;
+    pid_t pid;
+
+    while (remaining > 0)
+    {
+        pid = waitpid(-1, &status, 0);
+
+        if (pid == -1)
+        {
+            if (errno != EINTR)
+            {
+                perror("Wait error");
+                return 1;
+            }
+
+            // Parent was signalled directly (e.g. kill <pid>)
+            if (!running && !forwarded)
+            {
+                kill(a, SIGINT);
+                kill(b, SIGINT);
+                forwarded = 1;
+            }
+
+            continue;
+        }
+
+        if (pid != a && pid != b)
+            continue;
+
+        remaining--;
+
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            failed = 1;
+
+        if (remaining == 1 && !forwarded)
+        {
+            kill(pid == a ? b : a, SIGINT);
+            forwarded = 1;
+        }
+    }
+
+    return failed;
+}
+
+
+// Network call: sender and receiver child processes
+static int run_network_call(const char *peer_ip,
+                            int peer_port, int local_port)
+{
+    pid_t sender_pid;
+    pid_t receiver_pid;
+
+    install_stop_handler();
+
+    printf("[MAIN] Peer: %s:%d, Local port: %d\n",
+           peer_ip, peer_port, local_port);
+    printf("[MAIN] Press Ctrl+C to end the call.\n");
+
+    // Create receiver process
+    receiver_pid = fork();
+
+    if (receiver_pid == -1)
+    {
+        perror("Receiver fork error");
+        return 1;
+    }
+
+    if (receiver_pid == 0)
+        exit(run_receiver(local_port));
+
+    // Create sender process
+    sender_pid = fork();
+
+    if (sender_pid == -1)
+    {
+        perror("Sender fork error");
+
+        kill(receiver_pid, SIGINT);
+        waitpid(receiver_pid, NULL, 0);
+
+        return 1;
+    }
+
+    if (sender_pid == 0)
+        exit(run_sender(peer_ip, peer_port));
+
+    printf("[MAIN] Receiver PID: %d\n", (int)receiver_pid);
+    printf("[MAIN] Sender PID: %d\n", (int)sender_pid);
+
+    if (wait_call_children(sender_pid, receiver_pid) != 0)
+    {
+        printf("[MAIN] Call ended with an error.\n");
+        return 1;
+    }
+
+    printf("[MAIN] All processes terminated.\n");
+    printf("[MAIN] Call ended.\n");
+
+    return 0;
+}
+
+
+// Parse a port number argument (1-65535)
+static int parse_port(const char *text)
+{
+    char *end;
+    long port;
+
+    errno = 0;
+    port = strtol(text, &end, 10);
+
+    if (errno != 0 || *end != '\0' || port < 1 || port > 65535)
+        return -1;
+
+    return (int)port;
+}
+
+
+// Print command line usage
+static void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage:\n"
+            "  %s                                   "
+            "local loopback test (%d s)\n"
+            "  %s <peer_ip> [peer_port] [local_port] "
+            "UDP voice call (default port %d)\n",
+            prog, TEST_SECONDS, prog, DEFAULT_PORT);
+}
+
+
+// Local loopback test: capture -> pipe -> playback
+static int run_loopback_test(void)
 {
     int pipefd[2];
     pid_t capture_pid;
     pid_t playback_pid;
     int capture_status;
     int playback_status;
-
-    // Disable stdout buffering
-    setvbuf(stdout, NULL, _IONBF, 0);
-
-    // Handle broken pipe as a write error
-    signal(SIGPIPE, SIG_IGN);
-
-    printf("=== UNIX Voice Communication ===\n");
-    printf("[MAIN] PID: %d\n", (int)getpid());
 
     // Create IPC pipe
     if (ipc_create(pipefd) == -1)
@@ -206,4 +483,59 @@ int main(void)
     printf("[MAIN] Audio test completed.\n");
 
     return 0;
+}
+
+
+// Main process
+int main(int argc, char *argv[])
+{
+    int peer_port = DEFAULT_PORT;
+    int local_port = DEFAULT_PORT;
+
+    // Disable stdout buffering
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    // Handle broken pipe as a write error
+    signal(SIGPIPE, SIG_IGN);
+
+    if (argc > 4)
+    {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (argc >= 2)
+    {
+        struct in_addr addr;
+
+        if (inet_pton(AF_INET, argv[1], &addr) != 1)
+        {
+            fprintf(stderr, "Invalid peer IP address: %s\n", argv[1]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (argc >= 3 && (peer_port = parse_port(argv[2])) == -1)
+    {
+        fprintf(stderr, "Invalid peer port: %s\n", argv[2]);
+        return 1;
+    }
+
+    // Local port defaults to the peer port
+    local_port = peer_port;
+
+    if (argc == 4 && (local_port = parse_port(argv[3])) == -1)
+    {
+        fprintf(stderr, "Invalid local port: %s\n", argv[3]);
+        return 1;
+    }
+
+    printf("=== UNIX Voice Communication ===\n");
+    printf("[MAIN] PID: %d\n", (int)getpid());
+
+    if (argc == 1)
+        return run_loopback_test();
+
+    return run_network_call(argv[1], peer_port, local_port);
 }
