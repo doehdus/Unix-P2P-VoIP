@@ -210,6 +210,28 @@ int wav_write_frame(wav_writer_t *writer, const int16_t *frame)
 }
 
 
+// Rewrite the header in place while recording continues.
+// pwrite() writes at the given offset (0) WITHOUT moving the file offset,
+// so the next wav_write() still appends at the end of the file.
+// (wav_close() uses lseek() instead because the file is closed right after.)
+int wav_update_header(wav_writer_t *writer)
+{
+    uint8_t header[WAV_HEADER_BYTES];
+    ssize_t result;
+
+    if (writer->fd == -1)
+        return -1;
+
+    build_header(header, writer->data_bytes);
+
+    do
+        result = pwrite(writer->fd, header, sizeof(header), 0);
+    while (result == -1 && errno == EINTR);
+
+    return result == (ssize_t)sizeof(header) ? 0 : -1;
+}
+
+
 // Go back to the start with lseek(), write the final sizes, close the file
 int wav_close(wav_writer_t *writer)
 {
