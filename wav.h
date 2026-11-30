@@ -71,6 +71,11 @@ int wav_write(wav_writer_t *writer, const int16_t *samples, size_t count);
 int wav_write_frame(wav_writer_t *writer, const int16_t *frame);
 int wav_close(wav_writer_t *writer);
 
+// Rewrite the header with the sizes written so far, without closing.
+// Called periodically so a recording killed by SIGKILL/crash is still
+// a valid WAV file up to the last update.
+int wav_update_header(wav_writer_t *writer);
+
 // Reader
 int wav_reader_open(wav_reader_t *reader, const char *path);
 long wav_read(wav_reader_t *reader, int16_t *samples, size_t count);

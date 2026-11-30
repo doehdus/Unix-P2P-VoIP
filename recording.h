@@ -26,6 +26,7 @@
 // records its own stream, and the parent mixes the two files after the call:
 //
 //   parent:   fm_create_session_dir(NULL, dir, sizeof(dir));
+//             recording_set_call_start();     (common time line, see below)
 //   sender:   recording_start(REC_TX, dir); ... recording_write(REC_TX, frame);
 //             ... recording_stop(REC_TX);
 //   receiver: recording_start(REC_RX, dir); ... recording_write(REC_RX, frame);
@@ -42,6 +43,25 @@ typedef enum
     REC_TX = 0,     // sent audio (microphone)
     REC_RX = 1      // received audio (network)
 } rec_stream_t;
+
+// Time alignment
+//
+// tx.wav and rx.wav must share one time line, or mix.wav puts the peer's
+// voice at the wrong moment. Problems without alignment:
+//   - rx starts only when the peer's first packet arrives (peer started late)
+//   - while no packets arrive (peer paused, network gap) nothing is written
+// recording_set_call_start() stores the call start time in the parent.
+// Children inherit it through fork(). Before each frame, recording_write()
+// compares "frames written" with "time elapsed since call start" and fills
+// the gap with silence when it is larger than REC_SYNC_SLACK_FRAMES.
+// If it is never called, no time-based padding is done.
+#define REC_SYNC_SLACK_FRAMES 10        // ~0.32 s tolerated network jitter
+
+// WAV header is refreshed every this many frames (~1 s) so the file stays
+// playable even if the process is killed without recording_stop()
+#define REC_HEADER_SYNC_FRAMES (SAMPLE_RATE / FRAME_SIZE)
+
+void recording_set_call_start(void);
 
 // Open tx.wav or rx.wav in session_dir
 int recording_start(rec_stream_t stream, const char *session_dir);

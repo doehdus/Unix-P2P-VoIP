@@ -15,12 +15,18 @@
 //      (660 Hz -> rx.wav, with 5 "lost" frames filled with silence)
 //   3. parent waits, then builds mix.wav and info.txt
 //   4. checks the WAV headers / lengths / mixed samples
-//   5. prints the call list and file info, writes to logs/
+//   5. time alignment: the "peer" joins 1 s late and pauses 0.5 s;
+//      rx.wav must still line up with tx.wav (real-time, takes ~3 s)
+//   6. a recording process killed by SIGKILL still leaves a valid header
+//   7. prints the call list and file info, writes to logs/
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
+#include <signal.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -113,6 +119,112 @@ static int child_receiver(const char *dir)
     }
 
     return recording_stop(REC_RX) == -1;
+}
+
+
+// ---- Time alignment test (real time) ----------------------------------
+
+#define LATE_FRAMES  31          // peer joins ~1 s late
+#define PAUSE_FROM   50
+#define PAUSE_FRAMES 16          // peer pauses ~0.5 s
+
+static struct timespec t0;      // set in the parent, inherited by children
+
+
+// Sleep until frame f is "due" (t0 + f * frame duration)
+static void wait_frame_time(long f)
+{
+    struct timespec now;
+    double due = (double)f * FRAME_SIZE / SAMPLE_RATE;
+    double elapsed;
+
+    for (;;)
+    {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        elapsed = (double)(now.tv_sec - t0.tv_sec) +
+                  (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
+        if (elapsed >= due)
+            return;
+
+        ts.tv_sec = 0;
+        ts.tv_nsec = (long)((due - elapsed) * 1e9);
+        if (ts.tv_nsec > 999999999L)
+            ts.tv_nsec = 999999999L;
+        nanosleep(&ts, NULL);
+    }
+}
+
+
+static int is_missing(long f)
+{
+    return f < LATE_FRAMES || (f >= PAUSE_FROM && f < PAUSE_FROM + PAUSE_FRAMES);
+}
+
+
+// Sender in real time: one frame every 32 ms from the call start
+static int child_sender_rt(const char *dir)
+{
+    int16_t frame[FRAME_SIZE];
+    long f;
+
+    if (recording_start(REC_TX, dir) == -1)
+        return 1;
+
+    for (f = 0; f < TEST_FRAMES; f++)
+    {
+        wait_frame_time(f);
+        fill_frame(frame, 440.0, f);
+        if (recording_write(REC_TX, frame) == -1)
+            return 1;
+    }
+
+    return recording_stop(REC_TX) == -1;
+}
+
+
+// Receiver in real time: nothing arrives for the first second and during
+// a 0.5 s pause. recording_write_silence() is NOT called; the gaps must be
+// filled by the time alignment in recording_write().
+static int child_receiver_rt(const char *dir)
+{
+    int16_t frame[FRAME_SIZE];
+    long f;
+
+    if (recording_start(REC_RX, dir) == -1)
+        return 1;
+
+    for (f = 0; f < TEST_FRAMES; f++)
+    {
+        wait_frame_time(f);
+        if (is_missing(f))
+            continue;
+
+        fill_frame(frame, 660.0, f);
+        if (recording_write(REC_RX, frame) == -1)
+            return 1;
+    }
+
+    return recording_stop(REC_RX) == -1;
+}
+
+
+// Records 40 frames, then kills itself with SIGKILL (no recording_stop)
+static int child_killed(const char *dir)
+{
+    int16_t frame[FRAME_SIZE];
+    long f;
+
+    recording_start(REC_TX, dir);
+    for (f = 0; f < 40; f++)
+    {
+        fill_frame(frame, 440.0, f);
+        recording_write(REC_TX, frame);
+    }
+
+    kill(getpid(), SIGKILL);
+    return 1;
 }
 
 
@@ -265,11 +377,98 @@ int main(void)
         unlink(path);
     }
 
-    // 5. Listing and file info
-    printf("== 5. Call list\n");
+    // 5. Time alignment
+    printf("== 5. Time alignment (peer joins 1 s late, pauses 0.5 s; ~3 s)\n");
+    {
+        char dir2[FM_PATH_MAX];
+        wav_reader_t r;
+        int16_t buf[FRAME_SIZE];
+        int16_t want[FRAME_SIZE];
+        long f;
+        int silent_ok = 1;
+        int aligned = 0;
+        int received = 0;
+
+        CHECK(fm_create_session_dir(NULL, dir2, sizeof(dir2)) == 0,
+              "second session directory: %s", dir2);
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        recording_set_call_start();
+
+        tx_pid = spawn(child_sender_rt, dir2);
+        rx_pid = spawn(child_receiver_rt, dir2);
+        CHECK(wait_ok(tx_pid) && wait_ok(rx_pid), "real-time children exited normally");
+        recording_finalize(dir2, "late peer (test)");
+
+        snprintf(path, sizeof(path), "%s/%s", dir2, REC_RX_FILE);
+        if (wav_reader_open(&r, path) == 0)
+        {
+            for (f = 0; f < TEST_FRAMES; f++)
+            {
+                int i;
+                int zero = 1;
+
+                if (wav_read(&r, buf, FRAME_SIZE) != FRAME_SIZE)
+                    break;
+
+                for (i = 0; i < FRAME_SIZE; i++)
+                    if (buf[i] != 0)
+                        zero = 0;
+
+                if (is_missing(f))
+                {
+                    if (!zero)
+                        silent_ok = 0;
+                    continue;
+                }
+
+                received++;
+                fill_frame(want, 660.0, f);
+                if (memcmp(buf, want, sizeof(want)) == 0)
+                    aligned++;
+            }
+            wav_reader_close(&r);
+        }
+
+        CHECK(silent_ok, "rx.wav is silent while the peer was absent");
+        // Allow a couple of frames of scheduling delay on a busy machine
+        CHECK(received > 0 && aligned >= received - 2,
+              "rx frames at the same time position as sent: %d / %d",
+              aligned, received);
+
+        // 6. Killed process: header refreshed every REC_HEADER_SYNC_FRAMES
+        printf("== 6. Recording process killed by SIGKILL\n");
+        {
+            char dir3[FM_PATH_MAX];
+            uint8_t h[WAV_HEADER_BYTES];
+            uint32_t data_size = 0;
+            int fd;
+
+            fm_create_session_dir(NULL, dir3, sizeof(dir3));
+            recording_set_call_start();
+            tx_pid = spawn(child_killed, dir3);
+            waitpid(tx_pid, NULL, 0);
+
+            // Read the raw header bytes (no file size recovery)
+            snprintf(path, sizeof(path), "%s/%s", dir3, REC_TX_FILE);
+            fd = open(path, O_RDONLY);
+            if (fd != -1 && read(fd, h, sizeof(h)) == (ssize_t)sizeof(h))
+                data_size = (uint32_t)h[40] | ((uint32_t)h[41] << 8) |
+                            ((uint32_t)h[42] << 16) | ((uint32_t)h[43] << 24);
+            if (fd != -1)
+                close(fd);
+
+            CHECK(data_size == (uint32_t)REC_HEADER_SYNC_FRAMES * FRAME_BYTES,
+                  "header written before the kill: %u bytes (%d frames)",
+                  (unsigned)data_size, REC_HEADER_SYNC_FRAMES);
+        }
+    }
+
+    // 7. Listing and file info
+    printf("== 7. Call list\n");
     CHECK(fm_print_call_list(NULL) >= 1, "call list shows the session");
 
-    printf("== 6. File info\n");
+    printf("== 8. File info\n");
     snprintf(path, sizeof(path), "%s/%s", dir, REC_MIX_FILE);
     fm_print_file_info(path);
 

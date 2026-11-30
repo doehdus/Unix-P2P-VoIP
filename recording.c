@@ -37,6 +37,11 @@
 static wav_writer_t writers[2] = { { -1, 0 }, { -1, 0 } };
 static uint32_t frame_counts[2];
 
+// Call start time (CLOCK_MONOTONIC: not affected by clock changes).
+// Set in the parent before fork(); copied into each child.
+static struct timespec call_start;
+static int call_start_set = 0;
+
 static const char *stream_files[2] = { REC_TX_FILE, REC_RX_FILE };
 static const char *stream_names[2] = { "TX", "RX" };
 
@@ -84,11 +89,35 @@ int recording_start(rec_stream_t stream, const char *session_dir)
 }
 
 
-int recording_write(rec_stream_t stream, const int16_t *frame)
+void recording_set_call_start(void)
 {
-    if (!valid_stream(stream) || writers[stream].fd == -1)
+    clock_gettime(CLOCK_MONOTONIC, &call_start);
+    call_start_set = 1;
+}
+
+
+// Frames that should exist by now if audio had been recorded
+// continuously since the call started
+static uint32_t frames_since_call_start(void)
+{
+    struct timespec now;
+    double elapsed;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    elapsed = (double)(now.tv_sec - call_start.tv_sec) +
+              (double)(now.tv_nsec - call_start.tv_nsec) / 1e9;
+
+    if (elapsed <= 0.0)
         return 0;
 
+    return (uint32_t)(elapsed * SAMPLE_RATE / FRAME_SIZE);
+}
+
+
+// Write one frame and count it (no time check).
+// Every REC_HEADER_SYNC_FRAMES the WAV header is refreshed.
+static int write_frame_raw(rec_stream_t stream, const int16_t *frame)
+{
     if (wav_write_frame(&writers[stream], frame) == -1)
     {
         LOG_ERROR("REC", "%s write error: %s",
@@ -97,21 +126,64 @@ int recording_write(rec_stream_t stream, const int16_t *frame)
     }
 
     frame_counts[stream]++;
+
+    if (frame_counts[stream] % REC_HEADER_SYNC_FRAMES == 0)
+        wav_update_header(&writers[stream]);
+
     return 0;
+}
+
+
+static const int16_t silence_frame[FRAME_SIZE * CHANNELS];   // all zero
+
+
+int recording_write(rec_stream_t stream, const int16_t *frame)
+{
+    if (!valid_stream(stream) || writers[stream].fd == -1)
+        return 0;
+
+    // Fill a time gap with silence before this frame.
+    // A small gap (< slack) is normal network jitter and is ignored;
+    // otherwise rx would drift later every time packets arrive in a burst.
+    if (call_start_set)
+    {
+        uint32_t expected = frames_since_call_start();
+
+        if (expected > frame_counts[stream] + REC_SYNC_SLACK_FRAMES)
+        {
+            uint32_t gap = expected - frame_counts[stream];
+
+            LOG_DEBUG("REC", "%s time gap: %u silent frames",
+                      stream_names[stream], (unsigned)gap);
+
+            while (gap-- > 0)
+            {
+                if (write_frame_raw(stream, silence_frame) == -1)
+                    return -1;
+            }
+        }
+    }
+
+    return write_frame_raw(stream, frame);
 }
 
 
 // Lost packets are dropped by the receiver, so rx.wav would become shorter
 // than tx.wav and the mix would drift out of sync. Writing silence for each
 // lost frame keeps both files on the same time line.
+//
+// With recording_set_call_start() long gaps are filled automatically, so
+// this is only needed for short losses (fewer than REC_SYNC_SLACK_FRAMES).
 int recording_write_silence(rec_stream_t stream, uint32_t frames)
 {
-    static const int16_t silence[FRAME_SIZE * CHANNELS];
     uint32_t i;
+
+    if (!valid_stream(stream) || writers[stream].fd == -1)
+        return 0;
 
     for (i = 0; i < frames; i++)
     {
-        if (recording_write(stream, silence) == -1)
+        if (write_frame_raw(stream, silence_frame) == -1)
             return -1;
     }
 
