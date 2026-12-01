@@ -3,6 +3,7 @@
 *.a
 voicechat
 audio_test
+test_recording
 
 #Runtime files
 logs/*

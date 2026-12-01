@@ -29,6 +29,31 @@ ipc.o: ipc.c ipc.h config.h
 network.o: network.c network.h config.h
 	$(CC) $(CFLAGS) -c network.c
 
+# Recording / file / log modules (no PortAudio needed)
+REC_OBJS = recording.o wav.o file_manager.o logger.o
+
+recording.o: recording.c recording.h wav.h logger.h config.h
+	$(CC) $(CFLAGS) -c recording.c
+
+wav.o: wav.c wav.h config.h
+	$(CC) $(CFLAGS) -c wav.c
+
+file_manager.o: file_manager.c file_manager.h wav.h logger.h config.h
+	$(CC) $(CFLAGS) -c file_manager.c
+
+logger.o: logger.c logger.h config.h
+	$(CC) $(CFLAGS) -c logger.c
+
+# Standalone test: sine waves -> tx/rx/mix WAV, session dirs, log, call list
+test_recording: test_recording.o $(REC_OBJS)
+	$(CC) test_recording.o $(REC_OBJS) -o test_recording -lm
+
+test_recording.o: test_recording.c recording.h wav.h file_manager.h logger.h config.h
+	$(CC) $(CFLAGS) -c test_recording.c
+
+test-recording: test_recording
+	./test_recording
+
 run: $(TARGET)
 	./$(TARGET)
 
@@ -37,6 +62,6 @@ run-udp-local: $(TARGET)
 	./$(TARGET) 127.0.0.1
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(TARGET) $(REC_OBJS) test_recording.o test_recording
 
-.PHONY: all run run-udp-local clean
+.PHONY: all run run-udp-local test-recording clean
