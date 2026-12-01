@@ -10,15 +10,15 @@ TARGET = voicechat
 # Recording / file / log modules (no PortAudio needed)
 REC_OBJS = recording.o wav.o file_manager.o logger.o
 
-OBJS = main.o capture.o playback.o ipc.o network.o $(REC_OBJS)
+OBJS = main.o capture.o playback.o ipc.o network.o ui.o $(REC_OBJS)
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(OBJS) -o $(TARGET) $(PA_LIBS)
+	$(CC) $(OBJS) -o $(TARGET) $(PA_LIBS) -lm
 
 main.o: main.c config.h capture.h playback.h ipc.h network.h \
-        recording.h file_manager.h logger.h
+        recording.h file_manager.h logger.h ui.h
 	$(CC) $(CFLAGS) -c main.c
 
 capture.o: capture.c capture.h config.h
@@ -26,6 +26,10 @@ capture.o: capture.c capture.h config.h
 
 playback.o: playback.c playback.h config.h
 	$(CC) $(CFLAGS) $(PA_CFLAGS) -c playback.c
+
+# [call-ui] experimental in-call terminal screen
+ui.o: ui.c ui.h
+	$(CC) $(CFLAGS) -c ui.c
 
 ipc.o: ipc.c ipc.h config.h
 	$(CC) $(CFLAGS) -c ipc.c
