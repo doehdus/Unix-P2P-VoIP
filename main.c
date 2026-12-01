@@ -14,6 +14,9 @@
 #include "playback.h"
 #include "ipc.h"
 #include "network.h"
+#include "recording.h"
+#include "file_manager.h"
+#include "logger.h"
 
 #define TEST_SECONDS 10
 
@@ -46,6 +49,33 @@ static void install_stop_handler(void)
 
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+}
+
+
+// Start recording one stream of the call; the call goes on without
+// recording if the file cannot be opened (rec_dir == NULL: no recording)
+static void call_recording_start(rec_stream_t stream, const char *rec_dir,
+                                 const char *who)
+{
+    if (rec_dir == NULL)
+        return;
+
+    if (recording_start(stream, rec_dir) == -1)
+        printf("[%s] Recording disabled: cannot open file in %s\n",
+               who, rec_dir);
+}
+
+
+// Record one frame; on a write error (e.g. disk full) stop recording
+// this stream but keep the call running
+static void call_recording_write(rec_stream_t stream, const int16_t *frame,
+                                 const char *who)
+{
+    if (recording_write(stream, frame) == -1)
+    {
+        printf("[%s] Recording write error, recording stopped\n", who);
+        recording_stop(stream);
+    }
 }
 
 
@@ -141,8 +171,8 @@ int run_playback(int fd)
 }
 
 
-// Sender child process: microphone -> UDP
-int run_sender(const char *peer_ip, int peer_port)
+// Sender child process: microphone -> UDP (and tx.wav if rec_dir != NULL)
+int run_sender(const char *peer_ip, int peer_port, const char *rec_dir)
 {
     int16_t buffer[FRAME_SIZE];
     net_sender_t sender;
@@ -161,6 +191,8 @@ int run_sender(const char *peer_ip, int peer_port)
         net_sender_close(&sender);
         return 1;
     }
+
+    call_recording_start(REC_TX, rec_dir, "SENDER");
 
     // Send audio frames until the call ends
     while (running)
@@ -181,8 +213,11 @@ int run_sender(const char *peer_ip, int peer_port)
             status = 1;
             break;
         }
+
+        call_recording_write(REC_TX, buffer, "SENDER");
     }
 
+    recording_stop(REC_TX);
     capture_close();
     net_sender_close(&sender);
 
@@ -193,11 +228,12 @@ int run_sender(const char *peer_ip, int peer_port)
 }
 
 
-// Receiver child process: UDP -> speaker
-int run_receiver(int local_port)
+// Receiver child process: UDP -> speaker (and rx.wav if rec_dir != NULL)
+int run_receiver(int local_port, const char *rec_dir)
 {
     int16_t buffer[FRAME_SIZE];
     net_receiver_t receiver;
+    uint32_t recorded_lost = 0;
     int underflow = 0;
     int result;
     int status = 0;
@@ -214,6 +250,8 @@ int run_receiver(int local_port)
         return 1;
     }
 
+    call_recording_start(REC_RX, rec_dir, "RECEIVER");
+
     // Receive and play audio frames until the call ends
     while (running)
     {
@@ -228,6 +266,23 @@ int run_receiver(int local_port)
         // Timeout or late/invalid packet
         if (result != NET_OK)
             continue;
+
+        // Frames lost just before this one: record silence so rx.wav
+        // stays on the same time line as tx.wav. Longer gaps are also
+        // filled by recording_write() from the call start time, so the
+        // count is capped to guard against a bogus sequence jump.
+        if (receiver.lost != recorded_lost)
+        {
+            uint32_t gap = receiver.lost - recorded_lost;
+
+            if (gap > NET_RESYNC_FRAMES)
+                gap = NET_RESYNC_FRAMES;
+
+            recording_write_silence(REC_RX, gap);
+            recorded_lost = receiver.lost;
+        }
+
+        call_recording_write(REC_RX, buffer, "RECEIVER");
 
         result = playback_write(buffer);
 
@@ -244,6 +299,7 @@ int run_receiver(int local_port)
             net_receiver_print_stats(&receiver);
     }
 
+    recording_stop(REC_RX);
     playback_close();
     net_receiver_close(&receiver);
 
@@ -312,11 +368,35 @@ static int run_network_call(const char *peer_ip,
 {
     pid_t sender_pid;
     pid_t receiver_pid;
+    char session_dir[FM_PATH_MAX];
+    const char *rec_dir = NULL;
+    int failed;
 
     install_stop_handler();
 
     printf("[MAIN] Peer: %s:%d, Local port: %d\n",
            peer_ip, peer_port, local_port);
+
+    // Log file and recording session are set up before fork(), so both
+    // children inherit the log descriptor, the session path and the
+    // call start time (common time line for tx.wav and rx.wav)
+    log_open(NULL);
+    LOG_INFO("MAIN", "Call to %s:%d (local port %d)",
+             peer_ip, peer_port, local_port);
+
+    if (fm_create_session_dir(NULL, session_dir, sizeof(session_dir)) == 0)
+    {
+        rec_dir = session_dir;
+        printf("[MAIN] Recording to %s/\n", rec_dir);
+    }
+    else
+    {
+        printf("[MAIN] Cannot create recording directory, "
+               "call will not be recorded.\n");
+    }
+
+    recording_set_call_start();
+
     printf("[MAIN] Press Ctrl+C to end the call.\n");
 
     // Create receiver process
@@ -325,11 +405,12 @@ static int run_network_call(const char *peer_ip,
     if (receiver_pid == -1)
     {
         perror("Receiver fork error");
+        log_close();
         return 1;
     }
 
     if (receiver_pid == 0)
-        exit(run_receiver(local_port));
+        exit(run_receiver(local_port, rec_dir));
 
     // Create sender process
     sender_pid = fork();
@@ -341,22 +422,40 @@ static int run_network_call(const char *peer_ip,
         kill(receiver_pid, SIGINT);
         waitpid(receiver_pid, NULL, 0);
 
+        log_close();
         return 1;
     }
 
     if (sender_pid == 0)
-        exit(run_sender(peer_ip, peer_port));
+        exit(run_sender(peer_ip, peer_port, rec_dir));
 
     printf("[MAIN] Receiver PID: %d\n", (int)receiver_pid);
     printf("[MAIN] Sender PID: %d\n", (int)sender_pid);
 
-    if (wait_call_children(sender_pid, receiver_pid) != 0)
+    failed = wait_call_children(sender_pid, receiver_pid);
+
+    printf("[MAIN] All processes terminated.\n");
+
+    // Both children have closed tx.wav / rx.wav: build mix.wav + info.txt.
+    // Done even after an error so the part that was recorded is kept.
+    if (rec_dir != NULL)
+    {
+        if (recording_finalize(rec_dir, peer_ip) == 0)
+            printf("[MAIN] Recording saved: %s/%s\n", rec_dir, REC_MIX_FILE);
+        else
+            printf("[MAIN] Recording could not be finalized (see %s/)\n",
+                   LOG_DIR);
+    }
+
+    LOG_INFO("MAIN", "Call ended%s", failed ? " with an error" : "");
+    log_close();
+
+    if (failed)
     {
         printf("[MAIN] Call ended with an error.\n");
         return 1;
     }
 
-    printf("[MAIN] All processes terminated.\n");
     printf("[MAIN] Call ended.\n");
 
     return 0;
