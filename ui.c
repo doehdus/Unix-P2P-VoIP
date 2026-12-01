@@ -17,7 +17,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <termios.h>
-#include <sys/mman.h>
+#include <sys/types.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <sys/wait.h>
 
 #include "ui.h"
@@ -63,22 +65,51 @@ int ui_enabled(void)
     return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 }
 
-
 ui_shared_t *ui_shared_create(void)
 {
     ui_shared_t *ui;
 
-    // Anonymous shared mapping: inherited by fork(), shared by all
-    ui = mmap(NULL, sizeof(*ui), PROT_READ | PROT_WRITE,
-              MAP_SHARED | MAP_ANON, -1, 0);
+    int shmid;
 
-    if (ui == MAP_FAILED)
+    // Create System V shared memory
+    shmid = shmget(
+        IPC_PRIVATE,
+        sizeof(ui_shared_t),
+        IPC_CREAT | 0600
+    );
+
+    if (shmid == -1)
     {
-        perror("UI mmap error");
+        perror("UI shmget error");
+
         return NULL;
     }
 
+    // Attach shared memory
+    ui = shmat(shmid, NULL, 0);
+
+    if (ui == (void *)-1)
+    {
+        perror("UI shmat error");
+
+        shmctl(shmid, IPC_RMID, NULL);
+
+        return NULL;
+    }
+
+    // Mark for automatic removal after detach
+    if (shmctl(shmid, IPC_RMID, NULL) == -1)
+    {
+        perror("UI shmctl error");
+
+        shmdt(ui);
+
+        return NULL;
+    }
+
+    // Initialize shared memory
     memset(ui, 0, sizeof(*ui));
+
     return ui;
 }
 
@@ -86,8 +117,12 @@ ui_shared_t *ui_shared_create(void)
 void ui_shared_destroy(ui_shared_t *ui)
 {
     if (ui != NULL)
-        munmap(ui, sizeof(*ui));
+    {
+        if (shmdt(ui) == -1)
+            perror("UI shmdt error");
+    }
 }
+
 
 
 int ui_frame_level(const int16_t *frame, int samples)

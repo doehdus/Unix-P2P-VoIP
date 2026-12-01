@@ -7,7 +7,8 @@
 
 // In-call terminal screen (experimental, feature/call-ui)
 //
-// The parent creates one ui_shared_t with mmap(MAP_SHARED) before fork().
+// The parent creates System V shared memory before fork()
+//using shmget() and shmat().
 // The sender and receiver children write their audio level and packet
 // counters into it, the parent reads it ~10 times a second to redraw the
 // screen, and the parent writes the mute flag that the sender reads.
