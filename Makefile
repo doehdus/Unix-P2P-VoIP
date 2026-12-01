@@ -7,14 +7,18 @@ PA_LIBS = $(shell pkg-config --libs portaudio-2.0)
 
 TARGET = voicechat
 
-OBJS = main.o capture.o playback.o ipc.o network.o
+# Recording / file / log modules (no PortAudio needed)
+REC_OBJS = recording.o wav.o file_manager.o logger.o
+
+OBJS = main.o capture.o playback.o ipc.o network.o $(REC_OBJS)
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
 	$(CC) $(OBJS) -o $(TARGET) $(PA_LIBS)
 
-main.o: main.c config.h capture.h playback.h ipc.h network.h
+main.o: main.c config.h capture.h playback.h ipc.h network.h \
+        recording.h file_manager.h logger.h
 	$(CC) $(CFLAGS) -c main.c
 
 capture.o: capture.c capture.h config.h
@@ -28,9 +32,6 @@ ipc.o: ipc.c ipc.h config.h
 
 network.o: network.c network.h config.h
 	$(CC) $(CFLAGS) -c network.c
-
-# Recording / file / log modules (no PortAudio needed)
-REC_OBJS = recording.o wav.o file_manager.o logger.o
 
 recording.o: recording.c recording.h wav.h logger.h config.h
 	$(CC) $(CFLAGS) -c recording.c
