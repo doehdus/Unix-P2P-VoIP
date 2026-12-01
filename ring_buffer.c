@@ -1,146 +1,103 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <time.h>
+
+#include <sys/types.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
 
 #include "ring_buffer.h"
 
-static unsigned ring_id;
+#define SEM_EMPTY 0
+#define SEM_FULL 1
+#define SEM_COUNT 2
 
 
-// Create a named semaphore
-static sem_t *make_sem(const char *name, unsigned value)
+union ring_semun
 {
-    sem_t *s = sem_open(name, O_CREAT | O_EXCL, 0600, value);
-
-    if (s == SEM_FAILED)
-        return SEM_FAILED;
-
-    if (sem_unlink(name) == -1)
-    {
-        int saved = errno;
-
-        sem_close(s);
-
-        errno = saved;
-
-        return SEM_FAILED;
-    }
-
-    return s;
-}
+    int val;
+    struct semid_ds *buf;
+    unsigned short *array;
+};
 
 
 // Create shared memory and semaphores
 int ring_create(ring_buffer_t *ring)
 {
-    char shm_name[32];
-    char empty_name[32];
-    char full_name[32];
+    union ring_semun arg;
 
-    unsigned id = ++ring_id;
+    unsigned short values[SEM_COUNT];
 
-    int fd;
     int saved;
 
+    ring->shmid = -1;
+    ring->semid = -1;
     ring->data = NULL;
-    ring->empty = SEM_FAILED;
-    ring->full = SEM_FAILED;
-
-    snprintf(shm_name, sizeof(shm_name),
-             "/vc_%ld_%u_m", (long)getpid(), id);
-
-    snprintf(empty_name, sizeof(empty_name),
-             "/vc_%ld_%u_e", (long)getpid(), id);
-
-    snprintf(full_name, sizeof(full_name),
-             "/vc_%ld_%u_f", (long)getpid(), id);
 
 
-    // Create shared memory
-    fd = shm_open(
-        shm_name,
-        O_CREAT | O_EXCL | O_RDWR,
-        0600
+    // Create System V shared memory
+    ring->shmid = shmget(
+        IPC_PRIVATE,
+        sizeof(ring_data_t),
+        IPC_CREAT | 0600
     );
 
-    if (fd == -1)
+    if (ring->shmid == -1)
         return -1;
 
 
-    // Remove the shared memory name
-    if (shm_unlink(shm_name) == -1)
-    {
-        saved = errno;
-
-        close(fd);
-
-        errno = saved;
-
-        return -1;
-    }
-
-
-    // Set shared memory size
-    if (ftruncate(fd, sizeof(ring_data_t)) == -1)
-    {
-        saved = errno;
-
-        close(fd);
-
-        errno = saved;
-
-        return -1;
-    }
-
-
-    // Map shared memory
-    ring->data = mmap(
+    // Attach shared memory
+    ring->data = shmat(
+        ring->shmid,
         NULL,
-        sizeof(ring_data_t),
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED,
-        fd,
         0
     );
 
-    saved = errno;
-
-    close(fd);
-
-    if (ring->data == MAP_FAILED)
+    if (ring->data == (void *)-1)
     {
         ring->data = NULL;
 
-        errno = saved;
-
-        return -1;
+        goto fail;
     }
 
 
-    // Initialize ring buffer
-    memset(ring->data, 0, sizeof(ring_data_t));
-
-
-    // Create empty semaphore
-    ring->empty = make_sem(
-        empty_name,
-        RING_BUFFER_SIZE
+    // Initialize shared memory
+    memset(
+        ring->data,
+        0,
+        sizeof(ring_data_t)
     );
 
-    if (ring->empty == SEM_FAILED)
+
+    // Create System V semaphore set
+    ring->semid = semget(
+        IPC_PRIVATE,
+        SEM_COUNT,
+        IPC_CREAT | 0600
+    );
+
+    if (ring->semid == -1)
         goto fail;
 
 
-    // Create full semaphore
-    ring->full = make_sem(full_name, 0);
+    // Initialize semaphore values
+    values[SEM_EMPTY] = RING_BUFFER_SIZE;
+    values[SEM_FULL] = 0;
 
-    if (ring->full == SEM_FAILED)
+    arg.array = values;
+
+    if (semctl(
+            ring->semid,
+            0,
+            SETALL,
+            arg
+        ) == -1)
+    {
         goto fail;
+    }
 
     return 0;
 
@@ -160,43 +117,118 @@ fail:
 // Release shared memory and semaphores
 void ring_destroy(ring_buffer_t *ring)
 {
-    if (ring->empty != SEM_FAILED)
-        sem_close(ring->empty);
+    // Remove semaphore set
+    if (ring->semid != -1)
+    {
+        if (semctl(
+                ring->semid,
+                0,
+                IPC_RMID
+            ) == -1)
+        {
+            perror("Semaphore removal error");
+        }
 
-    if (ring->full != SEM_FAILED)
-        sem_close(ring->full);
+        ring->semid = -1;
+    }
 
+
+    // Mark shared memory for removal
+    if (ring->shmid != -1)
+    {
+        if (shmctl(
+                ring->shmid,
+                IPC_RMID,
+                NULL
+            ) == -1)
+        {
+            perror("Shared memory removal error");
+        }
+
+        ring->shmid = -1;
+    }
+
+
+    // Detach shared memory
     if (ring->data != NULL)
-        munmap(ring->data, sizeof(ring_data_t));
+    {
+        if (shmdt(ring->data) == -1)
+            perror("Shared memory detach error");
 
-    ring->empty = SEM_FAILED;
-    ring->full = SEM_FAILED;
-    ring->data = NULL;
+        ring->data = NULL;
+    }
 }
 
 
-// Wait for an available buffer slot
+// Semaphore V operation
+static int signal_slot(
+    int semid,
+    unsigned short number
+)
+{
+    struct sembuf operation;
+
+    operation.sem_num = number;
+    operation.sem_op = 1;
+    operation.sem_flg = 0;
+
+    while (semop(
+               semid,
+               &operation,
+               1
+           ) == -1)
+    {
+        if (errno != EINTR)
+            return -1;
+    }
+
+    return 0;
+}
+
+
+// Semaphore P operation
 static int wait_slot(
-    sem_t *sem,
+    int semid,
+    unsigned short number,
     const volatile sig_atomic_t *running
 )
 {
-    const struct timespec delay = {0, 2000000L};
+    struct sembuf operation;
+
+    const struct timespec delay = {
+        0,
+        2000000L
+    };
+
+    operation.sem_num = number;
+    operation.sem_op = -1;
+    operation.sem_flg = IPC_NOWAIT;
+
 
     while (*running)
     {
-        if (sem_trywait(sem) == 0)
+        if (semop(
+                semid,
+                &operation,
+                1
+            ) == 0)
         {
             if (!*running)
             {
-                if (sem_post(sem) == -1)
+                if (signal_slot(
+                        semid,
+                        number
+                    ) == -1)
+                {
                     return -1;
+                }
 
                 return 1;
             }
 
             return 0;
         }
+
 
         if (errno == EINTR)
             continue;
@@ -218,22 +250,41 @@ int ring_push(
     const volatile sig_atomic_t *running
 )
 {
-    int rc = wait_slot(ring->empty, running);
+    int result;
 
-    if (rc != 0)
-        return rc;
+    // P operation on EMPTY semaphore
+    result = wait_slot(
+        ring->semid,
+        SEM_EMPTY,
+        running
+    );
 
+    if (result != 0)
+        return result;
+
+
+    // Copy PCM data to shared memory
     memcpy(
         ring->data->frames[ring->data->write_pos],
         frame,
         FRAME_BYTES
     );
 
-    ring->data->write_pos =
-        (ring->data->write_pos + 1) % RING_BUFFER_SIZE;
 
-    if (sem_post(ring->full) == -1)
+    // Move write position
+    ring->data->write_pos =
+        (ring->data->write_pos + 1)
+        % RING_BUFFER_SIZE;
+
+
+    // V operation on FULL semaphore
+    if (signal_slot(
+            ring->semid,
+            SEM_FULL
+        ) == -1)
+    {
         return -1;
+    }
 
     return 0;
 }
@@ -246,22 +297,41 @@ int ring_pop(
     const volatile sig_atomic_t *running
 )
 {
-    int rc = wait_slot(ring->full, running);
+    int result;
 
-    if (rc != 0)
-        return rc;
+    // P operation on FULL semaphore
+    result = wait_slot(
+        ring->semid,
+        SEM_FULL,
+        running
+    );
 
+    if (result != 0)
+        return result;
+
+
+    // Read PCM data from shared memory
     memcpy(
         frame,
         ring->data->frames[ring->data->read_pos],
         FRAME_BYTES
     );
 
-    ring->data->read_pos =
-        (ring->data->read_pos + 1) % RING_BUFFER_SIZE;
 
-    if (sem_post(ring->empty) == -1)
+    // Move read position
+    ring->data->read_pos =
+        (ring->data->read_pos + 1)
+        % RING_BUFFER_SIZE;
+
+
+    // V operation on EMPTY semaphore
+    if (signal_slot(
+            ring->semid,
+            SEM_EMPTY
+        ) == -1)
+    {
         return -1;
+    }
 
     return 0;
 }

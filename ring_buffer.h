@@ -3,9 +3,14 @@
 
 #include <stdint.h>
 #include <signal.h>
-#include <semaphore.h>
+
+#include <sys/types.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
 
 #include "config.h"
+
 
 typedef struct
 {
@@ -20,10 +25,10 @@ typedef struct
 
 typedef struct
 {
-    ring_data_t *data;
+    int shmid;
+    int semid;
 
-    sem_t *empty;
-    sem_t *full;
+    ring_data_t *data;
 
 } ring_buffer_t;
 

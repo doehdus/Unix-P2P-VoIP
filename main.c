@@ -28,7 +28,7 @@
 
 static volatile sig_atomic_t running = 1;
 
-// [call-ui] Shared screen state (mmap, created before fork).
+// [call-ui] System V shared memory (created before fork).
 // NULL when stdin/stdout is not a terminal: old text output is used.
 static ui_shared_t *g_ui = NULL;
 
