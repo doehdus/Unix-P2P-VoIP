@@ -293,17 +293,29 @@ static void draw(const ui_shared_t *ui, double elapsed, int peer_idle,
 }
 
 
-int ui_run(ui_shared_t *ui, pid_t sender, pid_t receiver,
+#define UI_KILL_AFTER_S 5.0   // SIGKILL children still alive this long after stop
+
+// Send a signal to every child that is still running
+static void signal_children(pid_t children[], int count, int sig)
+{
+    for (int i = 0; i < count; i++)
+        if (children[i] > 0)
+            kill(children[i], sig);
+}
+
+
+int ui_run(ui_shared_t *ui, pid_t children[], int count,
            volatile sig_atomic_t *running,
            const char *peer_ip, int peer_port, const char *rec_dir)
 {
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
     double start = now_seconds();
     double last_rx_time = start;
+    double stop_time = 0.0;
     uint32_t last_received = 0;
-    int sender_alive = 1;
-    int receiver_alive = 1;
+    int remaining = count;
     int stopping = 0;
+    int killed = 0;
     int failed = 0;
     int status;
     pid_t pid;
@@ -311,7 +323,7 @@ int ui_run(ui_shared_t *ui, pid_t sender, pid_t receiver,
 
     term_raw_on();
 
-    while (sender_alive || receiver_alive)
+    while (remaining > 0)
     {
         double now = now_seconds();
         int peer_idle;
@@ -337,39 +349,41 @@ int ui_run(ui_shared_t *ui, pid_t sender, pid_t receiver,
             }
         }
 
-        // Quit requested ('q' or Ctrl+C / SIGTERM): stop both children
-        if (!*running && !stopping)
+        // Reap children without blocking; one ending ends the call
+        for (int i = 0; i < count; i++)
         {
-            if (sender_alive)
-                kill(sender, SIGINT);
-            if (receiver_alive)
-                kill(receiver, SIGINT);
-            stopping = 1;
-        }
-
-        // Reap children without blocking
-        while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-        {
-            if (pid == sender)
-                sender_alive = 0;
-            else if (pid == receiver)
-                receiver_alive = 0;
-            else
+            if (children[i] <= 0)
                 continue;
 
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            pid = waitpid(children[i], &status, WNOHANG);
+
+            if (pid == 0 || (pid == -1 && errno == EINTR))
+                continue;
+
+            if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
                 failed = 1;
 
-            // One side ended: end the other one too
-            if (!stopping)
-            {
-                kill(pid == sender ? receiver : sender, SIGINT);
-                stopping = 1;
-            }
+            children[i] = 0;
+            remaining--;
+            *running = 0;
         }
 
-        if (pid == -1 && errno == ECHILD)
-            break;
+        // Quit requested ('q', Ctrl+C, or a child ended): stop the rest
+        if (!*running && !stopping)
+        {
+            signal_children(children, count, SIGTERM);
+            stopping = 1;
+            stop_time = now_seconds();
+        }
+
+        // A child that ignores SIGTERM (e.g. stuck in a semaphore) is killed
+        if (stopping && !killed && remaining > 0 &&
+            now_seconds() - stop_time > UI_KILL_AFTER_S)
+        {
+            signal_children(children, count, SIGKILL);
+            killed = 1;
+            failed = 1;
+        }
     }
 
     call_seconds = now_seconds() - start;

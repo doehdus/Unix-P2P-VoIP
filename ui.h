@@ -51,11 +51,12 @@ int ui_frame_level(const int16_t *frame, int samples);
 // the screen (errors on stderr still show)
 void ui_child_quiet(void);
 
-// Parent: draw the screen and handle keys (m = mute, q = quit) until both
-// children have exited. Replaces waitpid() for the call.
-// *running is cleared by the SIGINT handler. Returns 0 if both children
+// Parent: draw the screen and handle keys (m = mute, q = quit) until all
+// call children have exited. Replaces waitpid() for the call: when one
+// child ends or the user quits, the others get SIGTERM (SIGKILL after 5 s).
+// *running is cleared by the SIGINT handler. Returns 0 if every child
 // exited successfully.
-int ui_run(ui_shared_t *ui, pid_t sender, pid_t receiver,
+int ui_run(ui_shared_t *ui, pid_t children[], int count,
            volatile sig_atomic_t *running,
            const char *peer_ip, int peer_port, const char *rec_dir);
 
