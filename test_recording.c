@@ -1,24 +1,24 @@
 /*
- * test_recording.c - standalone test for recording / wav / file_manager / logger
+ * test_recording.c - 녹음 / wav / file_manager / logger 모듈 단독 테스트
  *
- * Author : Kim Junyeop (recording / file management)
+ * 작성자 : Kim Junyeop (녹음 / 파일 관리)
  */
 
-// Standalone test for the recording / file / log modules.
-// No microphone, speaker or network is needed: sine waves stand in for voices.
+// 녹음·파일·로그 모듈을 따로 떼어 시험하는 프로그램.
+// 마이크, 스피커, 네트워크가 필요 없다: 목소리 대신 사인파를 쓴다.
 //
 //   make test-recording
 //
-// What it does:
-//   1. creates recordings/YYYY-MM-DD/session_HHMMSS/
-//   2. forks a "sender" child (440 Hz -> tx.wav) and a "receiver" child
-//      (660 Hz -> rx.wav, with 5 "lost" frames filled with silence)
-//   3. parent waits, then builds mix.wav and info.txt
-//   4. checks the WAV headers / lengths / mixed samples
-//   5. time alignment: the "peer" joins 1 s late and pauses 0.5 s;
-//      rx.wav must still line up with tx.wav (real-time, takes ~3 s)
-//   6. a recording process killed by SIGKILL still leaves a valid header
-//   7. prints the call list and file info, writes to logs/
+// 하는 일:
+//   1. recordings/YYYY-MM-DD/session_HHMMSS/ 생성
+//   2. "송신" 자식(440Hz → tx.wav)과 "수신" 자식(660Hz → rx.wav,
+//      중간 5프레임은 "손실"로 보고 무음으로 채움)을 fork
+//   3. 부모가 자식을 기다린 뒤 mix.wav와 info.txt 생성
+//   4. WAV 헤더 / 길이 / 합친 샘플 값 검사
+//   5. 시간 맞추기: "상대"가 1초 늦게 들어오고 0.5초 멈춰도
+//      rx.wav가 tx.wav와 시간이 맞는지 확인 (실제 시간으로 약 3초 걸림)
+//   6. SIGKILL로 강제 종료된 녹음 프로세스도 올바른 헤더를 남기는지 확인
+//   7. 통화 목록과 파일 정보 출력, logs/에 로그 기록
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,14 +39,17 @@
 #include "file_manager.h"
 #include "logger.h"
 
-#define TEST_SECONDS 3
-#define TEST_FRAMES (SAMPLE_RATE * TEST_SECONDS / FRAME_SIZE)
-#define LOST_FROM 20
-#define LOST_COUNT 5
-#define AMPLITUDE 8000.0
+#define TEST_SECONDS 3                                          // 녹음 길이(초)
+#define TEST_FRAMES (SAMPLE_RATE * TEST_SECONDS / FRAME_SIZE)   // = 93프레임
+#define LOST_FROM 20            // 손실을 흉내 낼 시작 프레임
+#define LOST_COUNT 5            // 손실 프레임 수
+#define AMPLITUDE 8000.0        // 사인파 진폭 (두 파형을 더해도 32767을 넘지 않음)
 
+// 실패한 검사 수
 static int failures = 0;
 
+// 조건을 검사해 [PASS]/[FAIL]과 메시지를 출력하는 매크로
+// do { ... } while (0): if 문 안에서도 한 문장처럼 안전하게 쓰기 위한 관용구
 #define CHECK(cond, ...)                                  \
     do {                                                  \
         if (cond) { printf("  [PASS] "); }                \
@@ -56,13 +59,14 @@ static int failures = 0;
     } while (0)
 
 
-// Sample i of a sine wave (continuous across frames)
+// 사인파의 i번째 샘플 (프레임이 바뀌어도 파형이 끊기지 않게 전체 번호 사용)
 static int16_t sine(double freq, long i)
 {
     return (int16_t)(AMPLITUDE * sin(2.0 * M_PI * freq * i / SAMPLE_RATE));
 }
 
 
+// frame_no번째 프레임을 freq Hz 사인파로 채우기
 static void fill_frame(int16_t *frame, double freq, long frame_no)
 {
     int i;
@@ -72,7 +76,7 @@ static void fill_frame(int16_t *frame, double freq, long frame_no)
 }
 
 
-// Child process: plays the role of the sender (capture -> tx.wav)
+// 자식 프로세스: 송신 역할 (캡처 → tx.wav)
 static int child_sender(const char *dir)
 {
     int16_t frame[FRAME_SIZE];
@@ -88,13 +92,14 @@ static int child_sender(const char *dir)
             return 1;
     }
 
+    // 종료 코드: 0 성공, 1 실패
     return recording_stop(REC_TX) == -1;
 }
 
 
-// Child process: plays the role of the receiver (network -> rx.wav).
-// Frames LOST_FROM.. are "lost" and replaced with silence, like
-// recording_write_silence(REC_RX, receiver.lost - prev_lost) would do.
+// 자식 프로세스: 수신 역할 (네트워크 → rx.wav)
+// LOST_FROM번 프레임부터는 "손실"로 보고 무음으로 채운다.
+// 실제 수신 코드의 recording_write_silence(REC_RX, 새로 늘어난 손실 수)와 같다.
 static int child_receiver(const char *dir)
 {
     int16_t frame[FRAME_SIZE];
@@ -109,6 +114,7 @@ static int child_receiver(const char *dir)
         {
             LOG_WARN("NET", "simulated loss of %d frames", LOST_COUNT);
             recording_write_silence(REC_RX, LOST_COUNT);
+            // 손실 구간만큼 건너뜀 (루프의 f++ 때문에 1을 뺌)
             f += LOST_COUNT - 1;
             continue;
         }
@@ -122,16 +128,17 @@ static int child_receiver(const char *dir)
 }
 
 
-// ---- Time alignment test (real time) ----------------------------------
+// ---- 시간 맞추기 테스트 (실제 시간으로 진행) ---------------------------
 
-#define LATE_FRAMES  31          // peer joins ~1 s late
-#define PAUSE_FROM   50
-#define PAUSE_FRAMES 16          // peer pauses ~0.5 s
+#define LATE_FRAMES  31          // 상대가 약 1초 늦게 들어옴
+#define PAUSE_FROM   50          // 50번 프레임부터
+#define PAUSE_FRAMES 16          // 약 0.5초 동안 상대가 멈춤
 
-static struct timespec t0;      // set in the parent, inherited by children
+static struct timespec t0;      // 부모가 설정하고 자식들이 물려받는 기준 시각
 
 
-// Sleep until frame f is "due" (t0 + f * frame duration)
+// f번 프레임이 "나올 시각"(t0 + f * 프레임 길이)까지 잠듦
+// 실제 마이크처럼 32ms마다 한 프레임씩 나오게 흉내 낸다
 static void wait_frame_time(long f)
 {
     struct timespec now;
@@ -148,6 +155,7 @@ static void wait_frame_time(long f)
         if (elapsed >= due)
             return;
 
+        // 남은 시간만큼 잠들기 (nanosleep의 나노초 필드는 1초 미만이어야 함)
         ts.tv_sec = 0;
         ts.tv_nsec = (long)((due - elapsed) * 1e9);
         if (ts.tv_nsec > 999999999L)
@@ -157,13 +165,14 @@ static void wait_frame_time(long f)
 }
 
 
+// f번 프레임이 상대가 없던 구간(늦게 들어오기 전, 멈춘 동안)인지
 static int is_missing(long f)
 {
     return f < LATE_FRAMES || (f >= PAUSE_FROM && f < PAUSE_FROM + PAUSE_FRAMES);
 }
 
 
-// Sender in real time: one frame every 32 ms from the call start
+// 실제 시간으로 동작하는 송신: 통화 시작부터 32ms마다 한 프레임
 static int child_sender_rt(const char *dir)
 {
     int16_t frame[FRAME_SIZE];
@@ -184,9 +193,9 @@ static int child_sender_rt(const char *dir)
 }
 
 
-// Receiver in real time: nothing arrives for the first second and during
-// a 0.5 s pause. recording_write_silence() is NOT called; the gaps must be
-// filled by the time alignment in recording_write().
+// 실제 시간으로 동작하는 수신: 처음 1초 동안과 0.5초 멈춘 동안은
+// 아무것도 도착하지 않는다. recording_write_silence()는 부르지 않는다.
+// 빈 구간은 recording_write()의 시간 맞추기 기능이 채워야 한다.
 static int child_receiver_rt(const char *dir)
 {
     int16_t frame[FRAME_SIZE];
@@ -210,7 +219,8 @@ static int child_receiver_rt(const char *dir)
 }
 
 
-// Records 40 frames, then kills itself with SIGKILL (no recording_stop)
+// 40프레임을 녹음한 뒤 스스로 SIGKILL로 죽는다 (recording_stop 호출 없음)
+// 강제 종료돼도 주기적인 헤더 갱신 덕분에 파일이 남는지 확인하기 위함
 static int child_killed(const char *dir)
 {
     int16_t frame[FRAME_SIZE];
@@ -228,6 +238,8 @@ static int child_killed(const char *dir)
 }
 
 
+// 자식 프로세스를 만들어 fn(dir)을 실행시키고 PID를 반환
+// _exit(): 자식에서 부모의 stdio 버퍼를 다시 비우지 않도록 exit() 대신 사용
 static pid_t spawn(int (*fn)(const char *), const char *dir)
 {
     pid_t pid = fork();
@@ -239,6 +251,7 @@ static pid_t spawn(int (*fn)(const char *), const char *dir)
 }
 
 
+// 자식이 끝날 때까지 기다리고, 정상 종료(코드 0)했으면 1
 static int wait_ok(pid_t pid)
 {
     int status;
@@ -250,6 +263,7 @@ static int wait_ok(pid_t pid)
 }
 
 
+// WAV 파일의 형식과 길이가 기대값과 같은지 검사
 static void check_format(const char *path, double expect_seconds)
 {
     wav_info_t info;
@@ -261,6 +275,7 @@ static void check_format(const char *path, double expect_seconds)
           ok ? (unsigned)info.sample_rate : 0, ok ? (unsigned)info.channels : 0,
           ok ? (unsigned)info.bits_per_sample : 0);
 
+    // 실수 비교는 오차를 허용 (0.001초 이내)
     CHECK(ok && fabs(info.seconds - expect_seconds) < 0.001,
           "%s length: %.3f s (expected %.3f s)", path,
           ok ? info.seconds : -1.0, expect_seconds);
@@ -276,7 +291,7 @@ int main(void)
     pid_t rx_pid;
     struct stat st;
 
-    // 1. Log + session directory (in the parent, before fork)
+    // 1. 로그 + 세션 디렉터리 (fork 전에 부모에서)
     printf("== 1. Log and session directory\n");
     CHECK(log_open(NULL) == 0, "log opened in %s/", LOG_DIR);
     log_set_echo(0);
@@ -285,18 +300,18 @@ int main(void)
     CHECK(fm_create_session_dir(NULL, dir, sizeof(dir)) == 0,
           "session directory: %s", dir);
 
-    // 2. Record TX and RX in two child processes
+    // 2. 자식 프로세스 두 개에서 TX와 RX를 동시에 녹음
     printf("== 2. Recording in two processes (%d frames each)\n", TEST_FRAMES);
     tx_pid = spawn(child_sender, dir);
     rx_pid = spawn(child_receiver, dir);
     CHECK(wait_ok(tx_pid), "sender child (pid %d) exited normally", (int)tx_pid);
     CHECK(wait_ok(rx_pid), "receiver child (pid %d) exited normally", (int)rx_pid);
 
-    // 3. Mix + summary in the parent
+    // 3. 부모에서 합치기 + 요약 작성
     printf("== 3. Finalize (mix.wav, info.txt)\n");
     CHECK(recording_finalize(dir, "127.0.0.1 (test)") == 0, "finalize");
 
-    // 4. Verify files
+    // 4. 파일 검사
     printf("== 4. Verify\n");
     snprintf(path, sizeof(path), "%s/%s", dir, REC_TX_FILE);
     check_format(path, seconds);
@@ -305,7 +320,7 @@ int main(void)
     snprintf(path, sizeof(path), "%s/%s", dir, REC_MIX_FILE);
     check_format(path, seconds);
 
-    // mix = tx + rx, and silence where rx was lost
+    // mix = tx + rx 이고, rx가 손실된 구간은 tx만 들려야 함
     {
         wav_reader_t r;
         int16_t buf[FRAME_SIZE];
@@ -326,6 +341,7 @@ int main(void)
                     break;
                 }
 
+                // 샘플마다 기대값(440Hz + 660Hz, 손실 구간은 440Hz만)과 비교
                 for (i = 0; i < FRAME_SIZE; i++)
                 {
                     long n = f * FRAME_SIZE + i;
@@ -352,12 +368,13 @@ int main(void)
               LOST_FROM, LOST_FROM + LOST_COUNT - 1);
     }
 
+    // info.txt가 만들어졌는지, WAV가 아닌 파일은 거부되는지
     snprintf(path, sizeof(path), "%s/%s", dir, REC_INFO_FILE);
     CHECK(stat(path, &st) == 0 && st.st_size > 0, "%s written", path);
     CHECK(wav_read_info(path, &(wav_info_t){0}) == -1,
           "non-WAV file is rejected by wav_read_info");
 
-    // A recording that was killed before wav_close() still reads back
+    // wav_close() 전에 죽은 녹음 파일도 다시 읽을 수 있어야 함
     {
         wav_writer_t w;
         int16_t frame[FRAME_SIZE];
@@ -368,7 +385,7 @@ int main(void)
         wav_open(&w, path);
         wav_write_frame(&w, frame);
         wav_write_frame(&w, frame);
-        close(w.fd);    // simulate a crash: header still says 0 bytes
+        close(w.fd);    // 충돌 흉내: 헤더의 데이터 크기는 아직 0
 
         CHECK(wav_read_info(path, &info) == 0 &&
               info.data_bytes == 2 * FRAME_BYTES,
@@ -377,7 +394,7 @@ int main(void)
         unlink(path);
     }
 
-    // 5. Time alignment
+    // 5. 시간 맞추기
     printf("== 5. Time alignment (peer joins 1 s late, pauses 0.5 s; ~3 s)\n");
     {
         char dir2[FM_PATH_MAX];
@@ -385,13 +402,14 @@ int main(void)
         int16_t buf[FRAME_SIZE];
         int16_t want[FRAME_SIZE];
         long f;
-        int silent_ok = 1;
-        int aligned = 0;
-        int received = 0;
+        int silent_ok = 1;      // 상대가 없던 구간이 모두 무음인지
+        int aligned = 0;        // 제 시간 위치에 기록된 프레임 수
+        int received = 0;       // 실제로 받은 프레임 수
 
         CHECK(fm_create_session_dir(NULL, dir2, sizeof(dir2)) == 0,
               "second session directory: %s", dir2);
 
+        // 테스트 기준 시각과 녹음 모듈의 통화 시작 시각을 같은 순간으로 맞춤
         clock_gettime(CLOCK_MONOTONIC, &t0);
         recording_set_call_start();
 
@@ -422,6 +440,7 @@ int main(void)
                     continue;
                 }
 
+                // f번 위치에 f번 프레임이 그대로 들어 있으면 시간이 맞은 것
                 received++;
                 fill_frame(want, 660.0, f);
                 if (memcmp(buf, want, sizeof(want)) == 0)
@@ -431,12 +450,12 @@ int main(void)
         }
 
         CHECK(silent_ok, "rx.wav is silent while the peer was absent");
-        // Allow a couple of frames of scheduling delay on a busy machine
+        // 바쁜 컴퓨터에서는 스케줄링 지연으로 1~2프레임 어긋날 수 있으므로 허용
         CHECK(received > 0 && aligned >= received - 2,
               "rx frames at the same time position as sent: %d / %d",
               aligned, received);
 
-        // 6. Killed process: header refreshed every REC_HEADER_SYNC_FRAMES
+        // 6. 강제 종료된 프로세스: 헤더가 REC_HEADER_SYNC_FRAMES마다 갱신됐는지
         printf("== 6. Recording process killed by SIGKILL\n");
         {
             char dir3[FM_PATH_MAX];
@@ -449,7 +468,8 @@ int main(void)
             tx_pid = spawn(child_killed, dir3);
             waitpid(tx_pid, NULL, 0);
 
-            // Read the raw header bytes (no file size recovery)
+            // 헤더 바이트를 직접 읽음 (파일 크기로 보정하는 기능을 거치지 않기 위해)
+            // 40~43번 바이트 = data 청크 크기 (리틀엔디언)
             snprintf(path, sizeof(path), "%s/%s", dir3, REC_TX_FILE);
             fd = open(path, O_RDONLY);
             if (fd != -1 && read(fd, h, sizeof(h)) == (ssize_t)sizeof(h))
@@ -458,13 +478,14 @@ int main(void)
             if (fd != -1)
                 close(fd);
 
+            // 40프레임 중 마지막 헤더 갱신은 31프레임 시점
             CHECK(data_size == (uint32_t)REC_HEADER_SYNC_FRAMES * FRAME_BYTES,
                   "header written before the kill: %u bytes (%d frames)",
                   (unsigned)data_size, REC_HEADER_SYNC_FRAMES);
         }
     }
 
-    // 7. Listing and file info
+    // 7. 목록과 파일 정보 출력
     printf("== 7. Call list\n");
     CHECK(fm_print_call_list(NULL) >= 1, "call list shows the session");
 
