@@ -20,12 +20,17 @@
 #include "logger.h"
 #include "ring_buffer.h"
 #include "processing.h"
+#include "ui.h"   // [call-ui] experimental in-call screen
 
 #define TEST_SECONDS 10
 
 #define STATS_INTERVAL_FRAMES (SAMPLE_RATE * 5 / FRAME_SIZE)
 
 static volatile sig_atomic_t running = 1;
+
+// [call-ui] Shared screen state (mmap, created before fork).
+// NULL when stdin/stdout is not a terminal: old text output is used.
+static ui_shared_t *g_ui = NULL;
 
 
 // Signal handler
@@ -291,12 +296,23 @@ int run_sender(
             break;
         }
 
+        // [call-ui] mute = send (and record) silence; publish mic level
+        if (g_ui != NULL)
+        {
+            if (g_ui->muted)
+                memset(buffer, 0, sizeof(buffer));
+            g_ui->tx_level = ui_frame_level(buffer, FRAME_SIZE);
+        }
+
         // Send audio through UDP
         if (net_send_frame(&sender, buffer) == -1)
         {
             status = 1;
             break;
         }
+
+        if (g_ui != NULL)                       // [call-ui]
+            g_ui->sent = sender.sent;
 
         // Record transmitted audio
         call_recording_write(
@@ -369,6 +385,16 @@ int run_receiver(
         {
             status = 1;
             break;
+        }
+
+        // [call-ui] publish receive statistics
+        if (g_ui != NULL)
+        {
+            g_ui->lost = receiver.lost;
+            g_ui->late = receiver.late;
+            g_ui->received = receiver.received;
+            g_ui->rx_level = (result == NET_OK)
+                ? ui_frame_level(buffer, FRAME_SIZE) : 0;
         }
 
         // Timeout or invalid packet
@@ -625,6 +651,10 @@ static int run_network_call(
 
     recording_set_call_start();
 
+    // [call-ui] screen state shared with the children (before fork)
+    if (ui_enabled() && (g_ui = ui_shared_create()) != NULL)
+        g_ui->recording = (rec_dir != NULL);
+
 
     // Create four child processes
     for (int i = 0; i < 4; i++)
@@ -650,6 +680,9 @@ static int run_network_call(
         if (pid == 0)
         {
             int result = 1;
+
+            if (g_ui != NULL)                   // [call-ui]
+                ui_child_quiet();
 
             switch (i)
             {
@@ -717,8 +750,19 @@ static int run_network_call(
     printf("[MAIN] Press Ctrl+C to end the call.\n");
 
 
+    // [call-ui] screen loop replaces the plain wait when on a terminal
+    if (g_ui != NULL)
+    {
+        if (ui_run(g_ui, children, count, &running,
+                   peer_ip, peer_port, rec_dir) != 0)
+            failed = 1;
+
+        ui_print_summary(g_ui, rec_dir);
+        ui_shared_destroy(g_ui);
+        g_ui = NULL;
+    }
     // Wait for child processes
-    if (wait_call_children(
+    else if (wait_call_children(
             children,
             count
         ) != 0)

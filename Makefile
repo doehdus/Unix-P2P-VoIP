@@ -18,17 +18,17 @@ REC_OBJS = recording.o wav.o file_manager.o logger.o
 IPC_OBJS = ring_buffer.o processing.o
 
 OBJS = main.o capture.o playback.o ipc.o network.o \
-       $(REC_OBJS) $(IPC_OBJS)
+       $(REC_OBJS) $(IPC_OBJS) ui.o
 
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(OBJS) -o $(TARGET) $(PA_LIBS) $(IPC_LIBS)
+	$(CC) $(OBJS) -o $(TARGET) $(PA_LIBS) $(IPC_LIBS) -lm
 
 main.o: main.c config.h capture.h playback.h ipc.h network.h \
         recording.h file_manager.h logger.h \
-        ring_buffer.h processing.h
+        ring_buffer.h processing.h ui.h
 	$(CC) $(CFLAGS) -c main.c
 
 capture.o: capture.c capture.h config.h
@@ -57,6 +57,10 @@ logger.o: logger.c logger.h config.h
 
 ring_buffer.o: ring_buffer.c ring_buffer.h config.h
 	$(CC) $(CFLAGS) -c ring_buffer.c
+
+# [call-ui] experimental in-call terminal screen
+ui.o: ui.c ui.h
+	$(CC) $(CFLAGS) -c ui.c
 
 processing.o: processing.c processing.h ring_buffer.h config.h
 	$(CC) $(CFLAGS) -c processing.c
